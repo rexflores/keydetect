@@ -37,7 +37,7 @@ export type AnalysisState =
 
 // ── Batch / multi-file types ────────────────────────────────────────────────
 
-export type JobStatus = 'queued' | 'uploading' | 'analyzing' | 'done' | 'error';
+export type JobStatus = 'queued' | 'paused' | 'uploading' | 'analyzing' | 'done' | 'error';
 
 export interface FileJob {
   id: string;          // unique per job

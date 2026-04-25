@@ -1,5 +1,5 @@
-import { useState, useCallback } from 'react';
-import { Music } from 'lucide-react';
+import { useState, useCallback, useRef, useEffect } from 'react';
+import { Music, Plus, Pause, Play, Square, X } from 'lucide-react';
 import UploadZone from './components/UploadZone';
 import BatchQueue from './components/BatchQueue';
 import BatchResultsTable from './components/BatchResultsTable';
@@ -32,23 +32,136 @@ function makeUrlJob(url: string): FileJob {
 type AppMode = 'idle' | 'processing' | 'done';
 
 export default function App() {
-  const [mode, setMode]   = useState<AppMode>('idle');
-  const [jobs, setJobs]   = useState<FileJob[]>([]);
+  const [jobs, setJobs] = useState<FileJob[]>([]);
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
 
-  // Process a list of new FileJob objects, respecting concurrency limit
-  const processBatch = useCallback(async (newJobs: FileJob[]) => {
-    // Add all new jobs to state as 'queued'
-    setJobs(prev => [...prev, ...newJobs]);
-    setMode('processing');
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const cancelRequestedRef = useRef(false);
+  const jobsRef = useRef<FileJob[]>([]);
+  const runVersionRef = useRef(0);
+  const pausedRef = useRef(false);
+  const pauseWaitersRef = useRef<Array<() => void>>([]);
 
-    // Simple concurrency-limited runner
+  const hasActiveJobs = jobs.some(
+    (j) => j.status === 'queued' || j.status === 'paused' || j.status === 'uploading' || j.status === 'analyzing',
+  );
+  const mode: AppMode = jobs.length === 0 ? 'idle' : hasActiveJobs ? 'processing' : 'done';
+
+  const releasePauseWaiters = useCallback(() => {
+    const waiters = pauseWaitersRef.current.splice(0);
+    waiters.forEach((resolve) => resolve());
+  }, []);
+
+  const setPausedState = useCallback((paused: boolean) => {
+    pausedRef.current = paused;
+    setIsPaused(paused);
+    if (!paused) {
+      releasePauseWaiters();
+    }
+  }, [releasePauseWaiters]);
+
+  const waitIfPaused = useCallback(async () => {
+    while (pausedRef.current && !cancelRequestedRef.current) {
+      await new Promise<void>((resolve) => {
+        pauseWaitersRef.current.push(resolve);
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    jobsRef.current = jobs;
+  }, [jobs]);
+
+  useEffect(() => {
+    if (!hasActiveJobs) {
+      setPausedState(false);
+    }
+  }, [hasActiveJobs, setPausedState]);
+
+  const stopProcessing = useCallback(() => {
+    cancelRequestedRef.current = true;
+    runVersionRef.current += 1;
+    setPausedState(false);
+    abortControllersRef.current.forEach((controller) => controller.abort());
+    abortControllersRef.current.clear();
+    setShowAddModal(false);
+
+    setJobs((prev) => prev.map((j) => {
+      if (j.status === 'queued' || j.status === 'paused' || j.status === 'uploading' || j.status === 'analyzing') {
+        return { ...j, status: 'error', error: 'Cancelled by user.' };
+      }
+      return j;
+    }));
+  }, [setPausedState]);
+
+  const pauseJob = useCallback((jobId: string) => {
+    const current = jobsRef.current.find((j) => j.id === jobId);
+    if (!current || current.status === 'done' || current.status === 'error' || current.status === 'paused') {
+      return;
+    }
+
+    const controller = abortControllersRef.current.get(jobId);
+    if (controller) {
+      controller.abort();
+      abortControllersRef.current.delete(jobId);
+    }
+
+    setJobs((prev) => prev.map((j) => {
+      if (j.id !== jobId) return j;
+      if (j.status === 'done' || j.status === 'error') return j;
+      return { ...j, status: 'paused', error: undefined, progress: 0 };
+    }));
+  }, []);
+
+  const stopJob = useCallback((jobId: string) => {
+    const current = jobsRef.current.find((j) => j.id === jobId);
+    if (!current || current.status === 'done' || current.status === 'error') {
+      return;
+    }
+
+    const controller = abortControllersRef.current.get(jobId);
+    if (controller) {
+      controller.abort();
+      abortControllersRef.current.delete(jobId);
+    }
+
+    setJobs((prev) => prev.map((j) => {
+      if (j.id !== jobId) return j;
+      if (j.status === 'done' || j.status === 'error') return j;
+      return { ...j, status: 'error', error: 'Stopped by user.' };
+    }));
+  }, []);
+
+  // Process a list of jobs with bounded parallelism.
+  const processBatch = useCallback(async (newJobs: FileJob[], options?: { append?: boolean }) => {
+    const shouldAppend = options?.append ?? true;
+    const batchVersion = runVersionRef.current;
+    cancelRequestedRef.current = false;
+
+    if (shouldAppend) {
+      setJobs((prev) => [...prev, ...newJobs]);
+    }
+
     let i = 0;
-    async function runNext(): Promise<void> {
-      if (i >= newJobs.length) return;
-      const job = newJobs[i++];
 
-      // Mark uploading (or analyzing for URL jobs)
-      setJobs(prev => prev.map(j =>
+    async function runNext(): Promise<void> {
+      await waitIfPaused();
+
+      if (batchVersion !== runVersionRef.current || cancelRequestedRef.current || i >= newJobs.length) {
+        return;
+      }
+
+      const job = newJobs[i++];
+      const current = jobsRef.current.find((j) => j.id === job.id);
+      if (!current || current.status !== 'queued') {
+        return runNext();
+      }
+
+      const controller = new AbortController();
+      abortControllersRef.current.set(job.id, controller);
+
+      setJobs((prev) => prev.map((j) =>
         j.id === job.id
           ? { ...j, status: job.sourceUrl ? 'analyzing' : 'uploading' }
           : j,
@@ -56,58 +169,139 @@ export default function App() {
 
       try {
         const result = job.sourceUrl
-          ? await analyzeUrl(job.sourceUrl)
-          : await analyzeAudio(job.file!, (pct) => {
-              setJobs(prev => prev.map(j =>
-                j.id === job.id
-                  ? { ...j, status: pct < 100 ? 'uploading' : 'analyzing', progress: pct }
-                  : j,
-              ));
-            });
+          ? await analyzeUrl(job.sourceUrl, controller.signal)
+          : await analyzeAudio(
+              job.file!,
+              (pct) => {
+                setJobs((prev) => prev.map((j) =>
+                  j.id === job.id
+                    ? { ...j, status: pct < 100 ? 'uploading' : 'analyzing', progress: pct }
+                    : j,
+                ));
+              },
+              controller.signal,
+            );
 
-        setJobs(prev => prev.map(j =>
+        if (batchVersion !== runVersionRef.current || cancelRequestedRef.current) {
+          return;
+        }
+
+        setJobs((prev) => prev.map((j) =>
           j.id === job.id
             ? { ...j, status: 'done', result, progress: 100, displayName: result.filename }
             : j,
         ));
       } catch (err) {
+        // Aborts caused by pause/stop are handled by their own state updates.
+        if (batchVersion !== runVersionRef.current || controller.signal.aborted) {
+          return;
+        }
+
         const message = err instanceof Error ? err.message : 'Unknown error';
-        setJobs(prev => prev.map(j =>
+        setJobs((prev) => prev.map((j) =>
           j.id === job.id ? { ...j, status: 'error', error: message } : j,
         ));
+      } finally {
+        abortControllersRef.current.delete(job.id);
       }
 
       return runNext();
     }
 
-    // Launch up to CONCURRENCY runners
     const runners = Array.from({ length: Math.min(CONCURRENCY, newJobs.length) }, runNext);
     await Promise.all(runners);
-    setMode('done');
-  }, []);
+  }, [waitIfPaused]);
+
+  const enqueueJobs = useCallback((newJobs: FileJob[]) => {
+    if (!newJobs.length) return;
+
+    if (pausedRef.current) {
+      setJobs((prev) => [...prev, ...newJobs]);
+      return;
+    }
+
+    processBatch(newJobs);
+  }, [processBatch]);
+
+  const resumeJob = useCallback((jobId: string) => {
+    const current = jobsRef.current.find((j) => j.id === jobId);
+    if (!current || current.status !== 'paused') {
+      return;
+    }
+
+    const resumedJob: FileJob = { ...current, status: 'queued', error: undefined, progress: 0 };
+
+    setJobs((prev) => prev.map((j) =>
+      j.id === jobId ? resumedJob : j,
+    ));
+
+    if (!pausedRef.current) {
+      queueMicrotask(() => {
+        processBatch([resumedJob], { append: false });
+      });
+    }
+  }, [processBatch]);
+
+  const togglePauseProcessing = useCallback(() => {
+    if (pausedRef.current) {
+      setPausedState(false);
+      cancelRequestedRef.current = false;
+
+      const queuedJobs = jobsRef.current.filter((j) => j.status === 'queued');
+      if (queuedJobs.length > 0) {
+        processBatch(queuedJobs, { append: false });
+      }
+      return;
+    }
+
+    setPausedState(true);
+    runVersionRef.current += 1;
+
+    const activeIds = new Set(abortControllersRef.current.keys());
+    abortControllersRef.current.forEach((controller) => controller.abort());
+    abortControllersRef.current.clear();
+
+    // Re-queue interrupted jobs so resume continues from queue.
+    setJobs((prev) => prev.map((j) => {
+      if (activeIds.has(j.id) && (j.status === 'uploading' || j.status === 'analyzing')) {
+        return { ...j, status: 'queued', progress: 0, error: undefined };
+      }
+      return j;
+    }));
+  }, [processBatch, setPausedState]);
 
   function handleFiles(files: File[]) {
-    const newJobs = files.map(makeJob);
-    processBatch(newJobs);
+    enqueueJobs(files.map(makeJob));
+  }
+
+  function handleFilesFromModal(files: File[]) {
+    enqueueJobs(files.map(makeJob));
+    setShowAddModal(false);
   }
 
   function handleAddMore(files: File[]) {
-    const newJobs = files.map(makeJob);
-    setMode('processing');
-    processBatch(newJobs);
+    enqueueJobs(files.map(makeJob));
   }
 
   function handleUrl(url: string) {
-    const job = makeUrlJob(url);
-    processBatch([job]);
+    enqueueJobs([makeUrlJob(url)]);
+  }
+
+  function handleUrlFromModal(url: string) {
+    enqueueJobs([makeUrlJob(url)]);
+    setShowAddModal(false);
   }
 
   function reset() {
+    cancelRequestedRef.current = true;
+    runVersionRef.current += 1;
+    setPausedState(false);
+    abortControllersRef.current.forEach((controller) => controller.abort());
+    abortControllersRef.current.clear();
+    setShowAddModal(false);
     setJobs([]);
-    setMode('idle');
   }
 
-  // While processing: show upload zone (add-more) + live queue
   return (
     <div className="min-h-screen hero-glow">
       {/* Navbar */}
@@ -125,6 +319,25 @@ export default function App() {
 
       {/* Main */}
       <main className="max-w-5xl mx-auto px-4 sm:px-6 py-12 sm:py-20">
+
+        {/* ── PROCESSING ADD-MORE MODAL ───────────────────────────────────── */}
+        {mode === 'processing' && showAddModal && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
+            onClick={(e) => { if (e.target === e.currentTarget) setShowAddModal(false); }}
+          >
+            <div className="relative w-full max-w-2xl glass rounded-2xl p-6 shadow-2xl border border-[#2a2a3a]">
+              <button
+                onClick={() => setShowAddModal(false)}
+                className="absolute top-4 right-4 w-7 h-7 flex items-center justify-center rounded-full bg-[#1e1e2a] hover:bg-[#2a2a3a] border border-[#2a2a3a] text-slate-400 hover:text-white transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+              <h3 className="text-white font-semibold text-lg mb-5">Add more to analyse</h3>
+              <UploadZone onFiles={handleFilesFromModal} onUrl={handleUrlFromModal} />
+            </div>
+          </div>
+        )}
 
         {/* ── IDLE ─────────────────────────────────────────────────────────── */}
         {mode === 'idle' && (
@@ -159,7 +372,49 @@ export default function App() {
 
         {/* ── PROCESSING ───────────────────────────────────────────────────── */}
         {mode === 'processing' && jobs.length > 0 && (
-          <BatchQueue jobs={jobs} />
+          <div className="space-y-8">
+            <div className="flex items-center justify-between gap-4 flex-wrap">
+              <div>
+                <h2 className="text-2xl font-bold text-white">Processing Queue</h2>
+                <p className="text-slate-400 text-sm mt-1">
+                  Add more anytime while analysis is running.
+                </p>
+              </div>
+
+              <div className="flex gap-2 flex-wrap">
+                <button
+                  onClick={() => setShowAddModal(true)}
+                  className="flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-white text-sm font-semibold transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add more
+                </button>
+
+                <button
+                  onClick={togglePauseProcessing}
+                  className="flex items-center gap-2 px-4 py-2 rounded-xl bg-[#1e1e2a] hover:bg-[#2a2a3a] text-slate-300 text-sm font-medium transition-colors border border-[#2a2a3a] hover:border-amber-500/40"
+                >
+                  {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                  {isPaused ? 'Resume analysing' : 'Pause analysing'}
+                </button>
+
+                <button
+                  onClick={stopProcessing}
+                  className="flex items-center gap-2 px-4 py-2 rounded-xl bg-red-500/10 hover:bg-red-500/20 text-red-200 text-sm font-medium transition-colors border border-red-500/30"
+                >
+                  <Square className="w-3.5 h-3.5" />
+                  Stop
+                </button>
+              </div>
+            </div>
+
+            <BatchQueue
+              jobs={jobs}
+              onPauseJob={pauseJob}
+              onResumeJob={resumeJob}
+              onStopJob={stopJob}
+            />
+          </div>
         )}
 
         {/* ── DONE ─────────────────────────────────────────────────────────── */}
